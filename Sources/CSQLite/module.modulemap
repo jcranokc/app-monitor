@@ -1,5 +1,5 @@
 module CSQLite [system] {
-  header "/Applications/Xcode-beta.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/sqlite3.h"
+  header "shim.h"
   link "sqlite3"
   export *
 }
