@@ -2,9 +2,18 @@ import Foundation
 
 public struct AppHealthAuditor {
     private let fileManager: FileManager
+    private let commandRunner: (_ executable: String, _ arguments: [String]) -> CommandResult
 
     public init(fileManager: FileManager = .default) {
+        self.init(fileManager: fileManager, commandRunner: AppHealthAuditor.executeCommand)
+    }
+
+    init(
+        fileManager: FileManager = .default,
+        commandRunner: @escaping (_ executable: String, _ arguments: [String]) -> CommandResult
+    ) {
         self.fileManager = fileManager
+        self.commandRunner = commandRunner
     }
 
     public func audit(app: MonitoredApp) -> [AppHealthFinding] {
@@ -24,9 +33,10 @@ public struct AppHealthAuditor {
             ]
         }
 
-        findings.append(signatureFinding(for: app, checkedAt: checkedAt))
+        let gatekeeperResult = gatekeeperResult(for: app)
+        findings.append(signatureFinding(for: app, checkedAt: checkedAt, gatekeeperResult: gatekeeperResult))
 
-        if let gatekeeper = gatekeeperFinding(for: app, checkedAt: checkedAt) {
+        if let gatekeeper = gatekeeperFinding(for: app, from: gatekeeperResult, checkedAt: checkedAt) {
             findings.append(gatekeeper)
         }
 
@@ -97,32 +107,96 @@ public struct AppHealthAuditor {
         return permissions.intValue & 0o022 != 0
     }
 
-    private func signatureFinding(for app: MonitoredApp, checkedAt: Date) -> AppHealthFinding {
-        let result = run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
-        if result.exitCode == 0 {
+    private func signatureFinding(
+        for app: MonitoredApp,
+        checkedAt: Date,
+        gatekeeperResult: CommandResult?
+    ) -> AppHealthFinding {
+        let deep = run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
+        if deep.exitCode == 0 {
+            return validSignatureFinding(for: app, checkedAt: checkedAt)
+        }
+
+        let assessment = CodeSignatureAssessment.classify(
+            bundlePath: app.path,
+            verifyOutput: deep.output,
+            verifyExitCode: deep.exitCode,
+            gatekeeperAccepted: gatekeeperResult.map { $0.exitCode == 0 }
+        )
+
+        switch assessment.outcome {
+        case .valid:
+            return validSignatureFinding(for: app, checkedAt: checkedAt)
+        case .benignKnownIssue:
             return AppHealthFinding(
                 appID: app.id,
                 severity: .info,
-                title: "Code Signature Valid",
-                detail: "codesign accepted the app bundle.",
+                title: "Code Signature Advisory",
+                detail: findingDetail(for: assessment, rawOutput: deep.output),
+                source: "Code Signing",
+                checkedAt: checkedAt
+            )
+        case .needsReview:
+            // Strict deep verification is harsher than what macOS enforces at
+            // launch. If the main bundle signature verifies cleanly, treat the
+            // finding as informational instead of a warning.
+            if run("/usr/bin/codesign", arguments: ["--verify", app.path]).exitCode == 0 {
+                return AppHealthFinding(
+                    appID: app.id,
+                    severity: .info,
+                    title: "Code Signature Advisory",
+                    detail: "Strict deep verification flagged this bundle, but the main bundle signature verifies cleanly, which is the check macOS enforces at launch. \(assessment.explanation)",
+                    source: "Code Signing",
+                    checkedAt: checkedAt
+                )
+            }
+            return AppHealthFinding(
+                appID: app.id,
+                severity: .warning,
+                title: "Code Signature Review Recommended",
+                detail: findingDetail(for: assessment, rawOutput: deep.output),
+                source: "Code Signing",
+                checkedAt: checkedAt
+            )
+        case .potentiallyCompromised:
+            return AppHealthFinding(
+                appID: app.id,
+                severity: .critical,
+                title: "Code Signature Issue",
+                detail: findingDetail(for: assessment, rawOutput: deep.output),
                 source: "Code Signing",
                 checkedAt: checkedAt
             )
         }
+    }
 
-        return AppHealthFinding(
+    private func validSignatureFinding(for app: MonitoredApp, checkedAt: Date) -> AppHealthFinding {
+        AppHealthFinding(
             appID: app.id,
-            severity: .critical,
-            title: "Code Signature Issue",
-            detail: result.output.isEmpty ? "codesign rejected the app bundle." : result.output,
+            severity: .info,
+            title: "Code Signature Valid",
+            detail: "codesign accepted the app bundle.",
             source: "Code Signing",
             checkedAt: checkedAt
         )
     }
 
-    private func gatekeeperFinding(for app: MonitoredApp, checkedAt: Date) -> AppHealthFinding? {
+    private func findingDetail(for assessment: CodeSignatureAssessment, rawOutput: String) -> String {
+        guard !rawOutput.isEmpty else { return assessment.explanation }
+        return "\(assessment.explanation)\n\ncodesign: \(rawOutput)"
+    }
+
+    private func gatekeeperResult(for app: MonitoredApp) -> CommandResult? {
         guard fileManager.fileExists(atPath: "/usr/sbin/spctl") else { return nil }
-        let result = run("/usr/sbin/spctl", arguments: ["--assess", "--type", "execute", app.path])
+        return run("/usr/sbin/spctl", arguments: ["--assess", "--type", "execute", app.path])
+    }
+
+    private func gatekeeperFinding(
+        for app: MonitoredApp,
+        from result: CommandResult?,
+        checkedAt: Date
+    ) -> AppHealthFinding? {
+        guard let result = result else { return nil }
         if result.exitCode == 0 {
             return AppHealthFinding(
                 appID: app.id,
@@ -162,6 +236,10 @@ public struct AppHealthAuditor {
     }
 
     private func run(_ executable: String, arguments: [String]) -> CommandResult {
+        commandRunner(executable, arguments)
+    }
+
+    private static func executeCommand(executable: String, arguments: [String]) -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -183,7 +261,7 @@ public struct AppHealthAuditor {
     }
 }
 
-private struct CommandResult {
+struct CommandResult {
     let exitCode: Int32
     let output: String
 }
